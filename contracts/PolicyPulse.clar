@@ -4,8 +4,13 @@
 (define-constant ERR_INVALID_INPUT (err u102))
 (define-constant ERR_ALREADY_VOTED (err u103))
 (define-constant ERR_POLICY_CLOSED (err u104))
+(define-constant ERR_COMMENT_NOT_FOUND (err u105))
+(define-constant ERR_INVALID_PARENT_COMMENT (err u106))
+(define-constant ERR_COMMENT_DELETED (err u107))
+(define-constant ERR_ALREADY_RATED (err u108))
 
 (define-data-var policy-counter uint u0)
+(define-data-var comment-counter uint u0)
 
 (define-map policies
   { policy-id: uint }
@@ -51,6 +56,31 @@
   }
 )
 
+(define-map policy-comments
+  { comment-id: uint }
+  {
+    policy-id: uint,
+    author: principal,
+    content: (string-ascii 1000),
+    parent-comment-id: (optional uint),
+    timestamp: uint,
+    upvotes: uint,
+    downvotes: uint,
+    is-deleted: bool,
+    reply-count: uint
+  }
+)
+
+(define-map comment-ratings
+  { comment-id: uint, rater: principal }
+  { rating: bool, timestamp: uint }
+)
+
+(define-map policy-comment-counter
+  { policy-id: uint }
+  { count: uint }
+)
+
 (define-public (create-policy (title (string-ascii 100)) (description (string-ascii 500)))
   (let
     (
@@ -76,6 +106,11 @@
     )
     
     (map-set policy-update-counter
+      { policy-id: policy-id }
+      { count: u0 }
+    )
+    
+    (map-set policy-comment-counter
       { policy-id: policy-id }
       { count: u0 }
     )
@@ -238,6 +273,151 @@
       total-votes: (+ (get votes-for policy) (get votes-against policy))
     })
     ERR_POLICY_NOT_FOUND
+  )
+)
+
+(define-public (add-comment (policy-id uint) (content (string-ascii 1000)) (parent-comment-id (optional uint)))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (comment-id (+ (var-get comment-counter) u1))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+      (comment-counter-data (default-to { count: u0 } (map-get? policy-comment-counter { policy-id: policy-id })))
+    )
+    (asserts! (get is-active policy) ERR_POLICY_CLOSED)
+    (asserts! (> (len content) u0) ERR_INVALID_INPUT)
+    
+    (match parent-comment-id
+      parent-id (begin
+        (let ((parent-comment (unwrap! (map-get? policy-comments { comment-id: parent-id }) ERR_INVALID_PARENT_COMMENT)))
+          (asserts! (is-eq (get policy-id parent-comment) policy-id) ERR_INVALID_PARENT_COMMENT)
+          (asserts! (not (get is-deleted parent-comment)) ERR_COMMENT_DELETED)
+          (map-set policy-comments
+            { comment-id: parent-id }
+            (merge parent-comment { reply-count: (+ (get reply-count parent-comment) u1) })
+          )
+        )
+      )
+      true
+    )
+    
+    (map-set policy-comments
+      { comment-id: comment-id }
+      {
+        policy-id: policy-id,
+        author: tx-sender,
+        content: content,
+        parent-comment-id: parent-comment-id,
+        timestamp: current-time,
+        upvotes: u0,
+        downvotes: u0,
+        is-deleted: false,
+        reply-count: u0
+      }
+    )
+    
+    (map-set policy-comment-counter
+      { policy-id: policy-id }
+      { count: (+ (get count comment-counter-data) u1) }
+    )
+    
+    (var-set comment-counter comment-id)
+    (ok comment-id)
+  )
+)
+
+(define-public (rate-comment (comment-id uint) (upvote bool))
+  (let
+    (
+      (comment (unwrap! (map-get? policy-comments { comment-id: comment-id }) ERR_COMMENT_NOT_FOUND))
+      (existing-rating (map-get? comment-ratings { comment-id: comment-id, rater: tx-sender }))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+    )
+    (asserts! (not (get is-deleted comment)) ERR_COMMENT_DELETED)
+    (asserts! (is-none existing-rating) ERR_ALREADY_RATED)
+    
+    (map-set comment-ratings
+      { comment-id: comment-id, rater: tx-sender }
+      { rating: upvote, timestamp: current-time }
+    )
+    
+    (if upvote
+      (map-set policy-comments
+        { comment-id: comment-id }
+        (merge comment { upvotes: (+ (get upvotes comment) u1) })
+      )
+      (map-set policy-comments
+        { comment-id: comment-id }
+        (merge comment { downvotes: (+ (get downvotes comment) u1) })
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (delete-comment (comment-id uint))
+  (let
+    (
+      (comment (unwrap! (map-get? policy-comments { comment-id: comment-id }) ERR_COMMENT_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get author comment)) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-deleted comment)) ERR_COMMENT_DELETED)
+    
+    (map-set policy-comments
+      { comment-id: comment-id }
+      (merge comment { is-deleted: true, content: "[deleted]" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (moderate-comment (comment-id uint) (policy-id uint))
+  (let
+    (
+      (comment (unwrap! (map-get? policy-comments { comment-id: comment-id }) ERR_COMMENT_NOT_FOUND))
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get creator policy)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get policy-id comment) policy-id) ERR_INVALID_INPUT)
+    (asserts! (not (get is-deleted comment)) ERR_COMMENT_DELETED)
+    
+    (map-set policy-comments
+      { comment-id: comment-id }
+      (merge comment { is-deleted: true, content: "[moderated]" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-comment (comment-id uint))
+  (map-get? policy-comments { comment-id: comment-id })
+)
+
+(define-read-only (get-comment-rating (comment-id uint) (rater principal))
+  (map-get? comment-ratings { comment-id: comment-id, rater: rater })
+)
+
+(define-read-only (get-policy-comment-count (policy-id uint))
+  (default-to { count: u0 } (map-get? policy-comment-counter { policy-id: policy-id }))
+)
+
+(define-read-only (get-total-comments)
+  (var-get comment-counter)
+)
+
+(define-read-only (get-comment-stats (comment-id uint))
+  (match (map-get? policy-comments { comment-id: comment-id })
+    comment (ok {
+      upvotes: (get upvotes comment),
+      downvotes: (get downvotes comment),
+      total-ratings: (+ (get upvotes comment) (get downvotes comment)),
+      reply-count: (get reply-count comment),
+      score: (- (get upvotes comment) (get downvotes comment))
+    })
+    ERR_COMMENT_NOT_FOUND
   )
 )
 
