@@ -8,9 +8,17 @@
 (define-constant ERR_INVALID_PARENT_COMMENT (err u106))
 (define-constant ERR_COMMENT_DELETED (err u107))
 (define-constant ERR_ALREADY_RATED (err u108))
+(define-constant ERR_INSUFFICIENT_STAKE (err u109))
+(define-constant ERR_ALREADY_STAKED (err u110))
+(define-constant ERR_STAKE_NOT_FOUND (err u111))
+(define-constant ERR_POLICY_NOT_RESOLVED (err u112))
+(define-constant ERR_ALREADY_CLAIMED (err u113))
+(define-constant ERR_STAKE_TOO_LOW (err u114))
+(define-constant ERR_INVALID_PREDICTION (err u115))
 
 (define-data-var policy-counter uint u0)
 (define-data-var comment-counter uint u0)
+(define-data-var minimum-stake uint u1000000)
 
 (define-map policies
   { policy-id: uint }
@@ -81,6 +89,37 @@
   { count: uint }
 )
 
+(define-map policy-stakes
+  { policy-id: uint, staker: principal }
+  {
+    amount: uint,
+    prediction: (string-ascii 20),
+    timestamp: uint,
+    claimed: bool
+  }
+)
+
+(define-map policy-stake-pools
+  { policy-id: uint }
+  {
+    total-staked: uint,
+    approved-stakes: uint,
+    rejected-stakes: uint,
+    outcome: (optional (string-ascii 20)),
+    resolution-timestamp: (optional uint)
+  }
+)
+
+(define-map user-stake-totals
+  { user: principal }
+  {
+    total-staked: uint,
+    total-rewards: uint,
+    active-stakes: uint,
+    successful-predictions: uint
+  }
+)
+
 (define-public (create-policy (title (string-ascii 100)) (description (string-ascii 500)))
   (let
     (
@@ -113,6 +152,17 @@
     (map-set policy-comment-counter
       { policy-id: policy-id }
       { count: u0 }
+    )
+    
+    (map-set policy-stake-pools
+      { policy-id: policy-id }
+      {
+        total-staked: u0,
+        approved-stakes: u0,
+        rejected-stakes: u0,
+        outcome: none,
+        resolution-timestamp: none
+      }
     )
     
     (var-set policy-counter policy-id)
@@ -421,6 +471,213 @@
   )
 )
 
+(define-public (stake-on-policy (policy-id uint) (amount uint) (prediction (string-ascii 20)))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (existing-stake (map-get? policy-stakes { policy-id: policy-id, staker: tx-sender }))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+      (stake-pool (default-to 
+        { total-staked: u0, approved-stakes: u0, rejected-stakes: u0, outcome: none, resolution-timestamp: none }
+        (map-get? policy-stake-pools { policy-id: policy-id })
+      ))
+      (user-totals (default-to 
+        { total-staked: u0, total-rewards: u0, active-stakes: u0, successful-predictions: u0 }
+        (map-get? user-stake-totals { user: tx-sender })
+      ))
+    )
+    (asserts! (get is-active policy) ERR_POLICY_CLOSED)
+    (asserts! (>= amount (var-get minimum-stake)) ERR_STAKE_TOO_LOW)
+    (asserts! (is-none existing-stake) ERR_ALREADY_STAKED)
+    (asserts! (or (is-eq prediction "approved") (is-eq prediction "rejected")) ERR_INVALID_PREDICTION)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set policy-stakes
+      { policy-id: policy-id, staker: tx-sender }
+      {
+        amount: amount,
+        prediction: prediction,
+        timestamp: current-time,
+        claimed: false
+      }
+    )
+    
+    (map-set policy-stake-pools
+      { policy-id: policy-id }
+      {
+        total-staked: (+ (get total-staked stake-pool) amount),
+        approved-stakes: (if (is-eq prediction "approved") 
+          (+ (get approved-stakes stake-pool) amount) 
+          (get approved-stakes stake-pool)
+        ),
+        rejected-stakes: (if (is-eq prediction "rejected") 
+          (+ (get rejected-stakes stake-pool) amount) 
+          (get rejected-stakes stake-pool)
+        ),
+        outcome: (get outcome stake-pool),
+        resolution-timestamp: (get resolution-timestamp stake-pool)
+      }
+    )
+    
+    (map-set user-stake-totals
+      { user: tx-sender }
+      {
+        total-staked: (+ (get total-staked user-totals) amount),
+        total-rewards: (get total-rewards user-totals),
+        active-stakes: (+ (get active-stakes user-totals) u1),
+        successful-predictions: (get successful-predictions user-totals)
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (resolve-policy (policy-id uint) (outcome (string-ascii 20)))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (stake-pool (unwrap! (map-get? policy-stake-pools { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+    )
+    (asserts! (is-eq tx-sender (get creator policy)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (get outcome stake-pool)) ERR_POLICY_NOT_RESOLVED)
+    (asserts! (or (is-eq outcome "approved") (is-eq outcome "rejected")) ERR_INVALID_INPUT)
+    
+    (map-set policy-stake-pools
+      { policy-id: policy-id }
+      (merge stake-pool { 
+        outcome: (some outcome), 
+        resolution-timestamp: (some current-time) 
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-stake-rewards (policy-id uint))
+  (let
+    (
+      (stake (unwrap! (map-get? policy-stakes { policy-id: policy-id, staker: tx-sender }) ERR_STAKE_NOT_FOUND))
+      (stake-pool (unwrap! (map-get? policy-stake-pools { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (outcome (unwrap! (get outcome stake-pool) ERR_POLICY_NOT_RESOLVED))
+      (user-totals (default-to 
+        { total-staked: u0, total-rewards: u0, active-stakes: u0, successful-predictions: u0 }
+        (map-get? user-stake-totals { user: tx-sender })
+      ))
+      (winning-pool (if (is-eq outcome "approved") (get approved-stakes stake-pool) (get rejected-stakes stake-pool)))
+      (losing-pool (if (is-eq outcome "approved") (get rejected-stakes stake-pool) (get approved-stakes stake-pool)))
+      (is-winner (is-eq (get prediction stake) outcome))
+      (reward-amount (if is-winner
+        (+ (get amount stake) (/ (* (get amount stake) losing-pool) winning-pool))
+        u0
+      ))
+    )
+    (asserts! (not (get claimed stake)) ERR_ALREADY_CLAIMED)
+    
+    (map-set policy-stakes
+      { policy-id: policy-id, staker: tx-sender }
+      (merge stake { claimed: true })
+    )
+    
+    (map-set user-stake-totals
+      { user: tx-sender }
+      {
+        total-staked: (get total-staked user-totals),
+        total-rewards: (+ (get total-rewards user-totals) reward-amount),
+        active-stakes: (- (get active-stakes user-totals) u1),
+        successful-predictions: (if is-winner 
+          (+ (get successful-predictions user-totals) u1) 
+          (get successful-predictions user-totals)
+        )
+      }
+    )
+    
+    (if (> reward-amount u0)
+      (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+      true
+    )
+    
+    (ok reward-amount)
+  )
+)
+
+(define-public (emergency-withdraw-stake (policy-id uint))
+  (let
+    (
+      (stake (unwrap! (map-get? policy-stakes { policy-id: policy-id, staker: tx-sender }) ERR_STAKE_NOT_FOUND))
+      (stake-pool (unwrap! (map-get? policy-stake-pools { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR_POLICY_NOT_FOUND))
+      (user-totals (default-to 
+        { total-staked: u0, total-rewards: u0, active-stakes: u0, successful-predictions: u0 }
+        (map-get? user-stake-totals { user: tx-sender })
+      ))
+    )
+    (asserts! (not (get is-active policy)) ERR_POLICY_CLOSED)
+    (asserts! (is-none (get outcome stake-pool)) ERR_POLICY_NOT_RESOLVED)
+    (asserts! (not (get claimed stake)) ERR_ALREADY_CLAIMED)
+    
+    (map-set policy-stakes
+      { policy-id: policy-id, staker: tx-sender }
+      (merge stake { claimed: true })
+    )
+    
+    (map-set user-stake-totals
+      { user: tx-sender }
+      {
+        total-staked: (- (get total-staked user-totals) (get amount stake)),
+        total-rewards: (get total-rewards user-totals),
+        active-stakes: (- (get active-stakes user-totals) u1),
+        successful-predictions: (get successful-predictions user-totals)
+      }
+    )
+    
+    (try! (as-contract (stx-transfer? (get amount stake) tx-sender tx-sender)))
+    (ok (get amount stake))
+  )
+)
+
+(define-read-only (get-policy-stake (policy-id uint) (staker principal))
+  (map-get? policy-stakes { policy-id: policy-id, staker: staker })
+)
+
+(define-read-only (get-policy-stake-pool (policy-id uint))
+  (map-get? policy-stake-pools { policy-id: policy-id })
+)
+
+(define-read-only (get-user-stake-totals (user principal))
+  (map-get? user-stake-totals { user: user })
+)
+
+(define-read-only (get-minimum-stake)
+  (var-get minimum-stake)
+)
+
+(define-read-only (calculate-potential-reward (policy-id uint) (staker principal))
+  (match (map-get? policy-stakes { policy-id: policy-id, staker: staker })
+    stake (match (map-get? policy-stake-pools { policy-id: policy-id })
+      stake-pool (let
+        (
+          (prediction (get prediction stake))
+          (amount (get amount stake))
+          (approved-stakes (get approved-stakes stake-pool))
+          (rejected-stakes (get rejected-stakes stake-pool))
+          (winning-pool (if (is-eq prediction "approved") approved-stakes rejected-stakes))
+          (losing-pool (if (is-eq prediction "approved") rejected-stakes approved-stakes))
+        )
+        (if (> winning-pool u0)
+          (ok (+ amount (/ (* amount losing-pool) winning-pool)))
+          (ok amount)
+        )
+      )
+      ERR_POLICY_NOT_FOUND
+    )
+    ERR_STAKE_NOT_FOUND
+  )
+)
+
 (define-private (update-user-stats (user principal) (policies-increment uint) (votes-increment uint))
   (let
     (
@@ -440,3 +697,4 @@
     )
   )
 )
+
