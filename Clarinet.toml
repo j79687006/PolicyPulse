@@ -9,6 +9,14 @@ requirements = []
 path = 'contracts/PolicyPulse.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.policy-coalitions]
+path = 'contracts/policy-coalitions.clar'
+clarity_version = 3
+epoch = 3.1
+[contracts.policy-analytics]
+path = 'contracts/policy-analytics.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
